@@ -187,6 +187,62 @@ pub(crate) fn image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
+/// Natural size in points of an SVG picture from its root `width`/`height` (CSS px at 96 ppi,
+/// pt, mm, cm, in) or its `viewBox`, and `"svg"`; None when the bytes are not an SVG document.
+/// The bytes are kept as vector data in the document media (#1910); rendering and DOCX
+/// `asvg:svgBlip` writing are separate work, so an SVG picture may draw as a placeholder
+/// until they land.
+pub(crate) fn svg_size(bytes: &[u8]) -> Option<(f32, f32, &'static str)> {
+    let text = std::str::from_utf8(bytes.get(..bytes.len().min(1 << 20))?).ok()?;
+    let start = text.find("<svg")?;
+    if text[..start].contains("<html") {
+        return None;
+    }
+    let tag = &text[start..text[start..].find('>').map(|i| start + i)?];
+    let attr = |name: &str| -> Option<&str> {
+        let pat = format!("{name}=");
+        let i = tag.find(&pat)? + pat.len();
+        let rest = tag[i..].trim_start();
+        let q = rest.chars().next()?;
+        if q != '"' && q != '\'' {
+            return None;
+        }
+        rest[1..].split(q).next()
+    };
+    let len = |v: &str| -> Option<f32> {
+        let v = v.trim();
+        let (num, k) = if let Some(n) = v.strip_suffix("px") {
+            (n, 0.75)
+        } else if let Some(n) = v.strip_suffix("pt") {
+            (n, 1.0)
+        } else if let Some(n) = v.strip_suffix("mm") {
+            (n, 72.0 / 25.4)
+        } else if let Some(n) = v.strip_suffix("cm") {
+            (n, 72.0 / 2.54)
+        } else if let Some(n) = v.strip_suffix("in") {
+            (n, 72.0)
+        } else if v.ends_with('%') {
+            return None;
+        } else {
+            (v, 0.75)
+        };
+        num.trim().parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map(|n| n * k)
+    };
+    let (mut w, mut h) = (attr("width").and_then(len), attr("height").and_then(len));
+    if (w.is_none() || h.is_none())
+        && let Some(vb) = attr("viewBox")
+    {
+        let n: Vec<f32> = vb.split(|c: char| c.is_whitespace() || c == ',').filter(|x| !x.is_empty()).filter_map(|x| x.parse().ok()).collect();
+        if n.len() == 4 && n[2] > 0.0 && n[3] > 0.0 {
+            w = w.or(Some(n[2] * 0.75));
+            h = h.or(Some(n[3] * 0.75));
+        }
+    }
+    let (w, h) = (w?, h?);
+    let k = (1584.0 / w.max(h)).min(1.0);
+    Some((w * k, h * k, "svg"))
+}
+
 /// Insert an encoded image at the selection as an inline picture, `width` points wide (default:
 /// its natural size at 96 ppi), never wider than the text column. The caret ends after it, so a
 /// script's next typing doesn't replace it (#965); Picture Format commands still act on it. The
@@ -200,9 +256,9 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str)
     let (natural_w, natural_h, ext) = match wordcraft_geom::picture::probe(&bytes) {
         Ok(pic) => (pic.width as f32 * 0.75, pic.height as f32 * 0.75, image_ext(&bytes)),
         Err(wordcraft_geom::picture::Refusal::Unsupported(why)) => return Err(CmdError::Failed(why.into())),
-        Err(_) => match wordcraft_render::metafile_size(&bytes) {
+        Err(_) => match svg_size(&bytes).or_else(|| wordcraft_render::metafile_size(&bytes)) {
             Some(size) => size,
-            None => return Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF, WMF, EMF)".into())),
+            None => return Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF, WMF, EMF, SVG)".into())),
         },
     };
     // Fitted to the room where it goes: the table cell, the column, its own section (#5428).

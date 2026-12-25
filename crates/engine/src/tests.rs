@@ -15587,6 +15587,17 @@ fn insert_picture_takes_a_windows_metafile() {
 }
 
 #[test]
+fn insert_picture_takes_an_svg_as_vector_data() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48" viewBox="0 0 96 48"><rect width="96" height="48"/></svg>"#;
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let r = run(&mut s, "insert.picture", json!({"data": crate::cmd::insert::base64_encode(svg)}));
+    assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(72.0), Some(36.0)), "{r}");
+    let key = r["media"].as_str().unwrap().to_string();
+    assert!(key.ends_with(".svg"), "{key}");
+    assert_eq!(s.doc.media.get(&key).map(|b| b.as_slice()), Some(&svg[..]));
+}
+
+#[test]
 fn window_commands_need_the_desktop_and_name_a_window() {
     use crate::cmd::view::OtherWindow;
     let mut s = s();

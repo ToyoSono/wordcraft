@@ -153,12 +153,50 @@ pub fn decode_pixmap_fx(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Option
 
 /// [`decode_pixmap_fx`], with why a picture isn't decoded (#5637).
 fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
+    if craft_svg::sniff::is_svg(bytes) || craft_svg::sniff::is_svgz(bytes) {
+        return rasterize_svg(bytes, fx);
+    }
     // The shared probe also charges what the decoder holds beside its output (#3644).
     let probe = wordcraft_geom::picture::probe(bytes)?;
     if !probe.fits(wordcraft_geom::MAX_DECODED_BYTES) {
         return Err(Refusal::TooLarge { width: probe.width, height: probe.height });
     }
     decode_pixmap_within(bytes, fx, wordcraft_geom::MAX_DECODED_BYTES)
+}
+
+/// Rasterises an SVG picture (#1910) through craft-svg's bounded tree-render path, which keeps
+/// text and embedded raster images. The vector bytes stay in the document media; only the
+/// drawing is rasterised, at the picture's natural size capped to a pixmap side.
+fn rasterize_svg(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
+    use craft_svg::tree::{draw, usvg};
+    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    let fonts = FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        std::sync::Arc::new(db)
+    });
+    let options = usvg::Options { fontdb: std::sync::Arc::clone(fonts), ..Default::default() };
+    let tree = craft_svg::tree::parse(bytes, &craft_svg::tree::Limits::default(), &options)
+        .map_err(|e| Refusal::Broken(format!("the SVG could not be read: {e}")))?;
+    let size = tree.size();
+    let (nw, nh) = (size.width(), size.height());
+    if !(nw.is_finite() && nh.is_finite() && nw > 0.0 && nh > 0.0) {
+        return Err(Refusal::Broken("the SVG has no size".into()));
+    }
+    let scale = (f64::from(MAX_DECODE_SIDE) / f64::from(nw.max(nh))).min(2.0);
+    let w = ((f64::from(nw) * scale).ceil() as u32).clamp(1, MAX_DECODE_SIDE);
+    let h = ((f64::from(nh) * scale).ceil() as u32).clamp(1, MAX_DECODE_SIDE);
+    let ts = usvg::Transform::from_scale(w as f32 / nw, h as f32 / nh);
+    let pm = draw::render(&tree, ts, w, h, 0, wordcraft_geom::MAX_DECODED_BYTES)
+        .map_err(|e| Refusal::Broken(format!("the SVG could not be drawn: {}", e.message)))?;
+    let _ = fx;
+    // tiny-skia pixmaps are premultiplied RGBA, which is exactly the layout Pixmap holds.
+    let data: Vec<vello_cpu::color::PremulRgba8> =
+        pm.data().as_chunks::<4>().0.iter().map(|p| vello_cpu::color::PremulRgba8 { r: p[0], g: p[1], b: p[2], a: p[3] }).collect();
+    if data.len() != w as usize * h as usize {
+        return Err(Refusal::Broken("the SVG could not be drawn".into()));
+    }
+    Ok(Pixmap::from_parts(data, w as u16, h as u16))
 }
 
 /// [`decode_pixmap_fx`] with an explicit RGBA byte budget (a small one in tests), and why a
@@ -1299,6 +1337,17 @@ fn average_blocks(pm: &Pixmap, k: usize, source: (usize, usize), step: usize) ->
 mod tests {
     use super::*;
     use crate::kurbo_rect;
+
+    #[test]
+    fn svg_picture_rasterises_with_its_text() {
+        // A red rect alone would draw even without text support; the black label is what
+        // tree-render must not drop (#1910).
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="red"/><text x="10" y="35" font-size="24" fill="black">OH</text></svg>"#;
+        let pm = decode_pixmap(svg).expect("SVG rasterises");
+        assert!(pm.width() > 0 && pm.height() > 0);
+        let dark = pm.data().iter().filter(|p| p.a > 0 && p.r < 60 && p.g < 60 && p.b < 60).count();
+        assert!(dark > 0, "the text label is drawn, not dropped");
+    }
 
     fn add_raster(doc: &mut Document, key: &str, img: image::RgbImage) {
         let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img), image::ImageFormat::Png).unwrap();

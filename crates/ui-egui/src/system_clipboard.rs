@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use craft::platform::clipboard::{ClipboardError, HTML, RTF, Written};
+use craft::platform::clipboard::{ClipboardError, EMF, HTML, RTF, SVG, Written};
 use craft::platform::clock::monotonic_ms;
 // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
@@ -268,13 +268,27 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
     let item = |make: fn(Arc<str>) -> ClipItem, text: &str| (!text.is_empty()).then(|| make(Arc::from(text)));
     let items: Vec<ClipItem> = match copied_image(app) {
         Some(Ok(image)) => {
-            [Some(ClipItem::Image(Arc::new(image))), item(ClipItem::Html, s("html")), item(ClipItem::Text, s("text"))].into_iter().flatten().collect()
+            // Vector data goes too, as image/svg+xml / image/emf, so another program can
+            // paste the picture as vectors rather than only as pixels (#1910).
+            let vector = copied_vector(app).map(|(mime, bytes)| ClipItem::custom(mime, bytes));
+            [vector, Some(ClipItem::Image(Arc::new(image))), item(ClipItem::Html, s("html")), item(ClipItem::Text, s("text"))]
+                .into_iter()
+                .flatten()
+                .collect()
         }
-        Some(Err(e)) => {
-            app.clipboard_published = false;
-            app.status(format!("Couldn't copy the picture: {e}"));
-            return;
-        }
+        Some(Err(e)) => match copied_vector(app) {
+            // No pixels to offer (an SVG picture isn't rasterised yet), but its vector
+            // data still copies.
+            Some((mime, bytes)) => [Some(ClipItem::custom(mime, bytes)), item(ClipItem::Html, s("html")), item(ClipItem::Text, s("text"))]
+                .into_iter()
+                .flatten()
+                .collect(),
+            None => {
+                app.clipboard_published = false;
+                app.status(format!("Couldn't copy the picture: {e}"));
+                return;
+            }
+        },
         None => {
             [item(ClipItem::Text, s("text")), item(ClipItem::Html, s("html")), item(ClipItem::Rtf, s("rtf")), item(ClipItem::MathMl, s("mathml"))]
                 .into_iter()
@@ -412,6 +426,24 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         }
     }
     app.shared_selection = Some(current);
+}
+
+/// The vector bytes of a lone copied picture, with their clipboard MIME type, when the
+/// picture is held as SVG or EMF data.
+fn copied_vector(app: &WordApp) -> Option<(&'static str, Arc<[u8]>)> {
+    use wordcraft_doc::{Block, para::InlineObject};
+    let fragment = app.session.clipboard.as_ref()?;
+    let [Block::Para(para)] = fragment.blocks.as_slice() else { return None };
+    let [InlineObject::Image { media, .. }] = para.objects.as_slice() else { return None };
+    let bytes = fragment.media.get(media).or_else(|| app.session.doc.media.get(media))?;
+    let mime = if media.ends_with(".svg") {
+        SVG
+    } else if media.ends_with(".emf") {
+        EMF
+    } else {
+        return None;
+    };
+    Some((mime, Arc::from(bytes.as_slice())))
 }
 
 /// RGBA8 pixels as an egui image, refused when the length doesn't match the size.

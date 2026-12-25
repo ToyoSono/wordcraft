@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 // PLAN(app-hub): the `craft` facade dependency of ui-egui (`craft::platform` = craft-platform), as in system_clipboard.rs
-use craft::platform::clipboard::ClipboardError;
+use craft::platform::clipboard::{ClipboardError, EMF, SVG};
 use craft::ui::runtime::commands::ClipboardHandle;
 use serde_json::{Value, json};
 
@@ -90,6 +90,19 @@ fn leave_equation(app: &mut WordApp) {
 /// Paste copied picture files, or the bitmap if allowed and there are no copied files.
 pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Value, String>> {
     let clip = system_clipboard::handle(app)?;
+    // Vector art first: an SVG or EMF flavour is kept as vector data, where the bitmap
+    // flavour beside it would lose that (#1910). EMF is Windows' CF_ENHMETAFILE.
+    if let Ok(Some(flavor)) = clip.read(&[SVG, EMF])
+        && !flavor.data.is_empty()
+        && (flavor.data.len() as u64) <= MAX_FILE_BYTES
+    {
+        leave_equation(app);
+        let r = app.execute("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&flavor.data)}));
+        if r.is_ok() {
+            app.select_inserted_picture(&r);
+            return Some(r);
+        }
+    }
     let r = match clip.read_files().ok().flatten().filter(|f| !f.is_empty()) {
         Some(files) => paste_files(app, files)?,
         None if !allow_bitmap => return None,
