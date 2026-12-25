@@ -170,6 +170,12 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     }
     let owned = app.session.clipboard.is_some() && o.get("privateClipboard").and_then(Value::as_bool) == Some(true);
     let ordinary = id == "edit.paste" && !explicit && !owned;
+    // Vector art before the text beside it (#1910): a drawing program's copy carries its
+    // markup as text too, and ordinary Paste used to insert that instead of the picture.
+    // Our own copy keeps its fragment below, with its size and floating properties.
+    if ordinary && let Some(r) = paste_picture::paste_vector(app) {
+        return PasteFill::Handled(r);
+    }
     if !o.contains_key("text")
         && let Some(text) = live_text.or_else(|| clip.read_text().ok().flatten()).filter(|t| !t.is_empty())
     {
@@ -227,6 +233,18 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
         // data rather than only the rasterised picture (#1910).
         for (key, mime) in [("svg", SVG), ("emf", EMF)] {
             if let Some(bytes) = paste_picture::clipboard_vector(app, mime) {
+                let data = wordcraft_engine::cmd::insert::base64_encode(&bytes);
+                if data.len() <= MAX_PICTURE_BYTES {
+                    o.insert(key.into(), Value::String(data));
+                }
+            }
+        }
+        // Our own copied picture's vector data, when the system clipboard doesn't carry it
+        // back: EMF is read-only there (no CF_ENHMETAFILE is written), so a cut EMF picture
+        // offered no EMF choice in Paste Special (#1910).
+        if owned && let Some((mime, bytes)) = copied_vector(app) {
+            let key = if mime == SVG { "svg" } else { "emf" };
+            if !o.contains_key(key) {
                 let data = wordcraft_engine::cmd::insert::base64_encode(&bytes);
                 if data.len() <= MAX_PICTURE_BYTES {
                     o.insert(key.into(), Value::String(data));
@@ -299,10 +317,19 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
             }
         },
         None => {
-            [item(ClipItem::Text, s("text")), item(ClipItem::Html, s("html")), item(ClipItem::Rtf, s("rtf")), item(ClipItem::MathMl, s("mathml"))]
-                .into_iter()
-                .flatten()
-                .collect()
+            // A lone vector picture copied_image didn't take (its paragraph holds more than
+            // the picture alone) still offers its vector data (#1910).
+            let vector = copied_vector(app).map(|(mime, bytes)| ClipItem::custom(mime, bytes));
+            [
+                vector,
+                item(ClipItem::Text, s("text")),
+                item(ClipItem::Html, s("html")),
+                item(ClipItem::Rtf, s("rtf")),
+                item(ClipItem::MathMl, s("mathml")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
         }
     };
     app.clipboard_published = offer_or_copy_text(ctx, &items, s("text"));
@@ -1046,6 +1073,44 @@ mod tests {
         let r = a.run("edit.pasteSpecial", json!({"as": "svg"})).unwrap();
         assert_eq!(r["pastedAs"], "svg");
         assert!(a.session.doc.media.keys().any(|k| k.ends_with(".svg")), "kept as vector data");
+    }
+
+    /// A cut EMF picture offers EMF in Paste Special from our own copy: the system clipboard
+    /// writes no CF_ENHMETAFILE back, so the flavour alone would offer none (#1910).
+    #[test]
+    fn paste_special_offers_our_cut_emf() {
+        // A 25 mm square EMF with a red rectangle over its right half.
+        let le32 = |vals: &[i32]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let rec = |typ: u32, payload: &[u8]| {
+            let mut v = typ.to_le_bytes().to_vec();
+            v.extend(((8 + payload.len()) as u32).to_le_bytes());
+            v.extend(payload);
+            v
+        };
+        let mut emf = vec![0u8; 88];
+        emf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        emf[4..8].copy_from_slice(&88u32.to_le_bytes());
+        emf[8..24].copy_from_slice(&le32(&[0, 0, 100, 100]));
+        emf[24..40].copy_from_slice(&le32(&[0, 0, 2500, 2500]));
+        emf[40..44].copy_from_slice(&0x464D_4520u32.to_le_bytes());
+        emf[72..88].copy_from_slice(&le32(&[1000, 1000, 250, 250]));
+        emf.extend(rec(39, &le32(&[1, 0, 0x0000_00FF, 0])));
+        emf.extend(rec(37, &le32(&[1])));
+        emf.extend(rec(43, &le32(&[50, 0, 100, 100])));
+        emf.extend(rec(14, &[0; 12]));
+        let mut a = app_holding(&[]);
+        let data = wordcraft_engine::cmd::insert::base64_encode(&emf);
+        a.run("insert.picture", json!({"data": data})).unwrap();
+        assert!(a.session.doc.media.keys().any(|k| k.ends_with(".emf")));
+        a.run("select.all", json!({})).unwrap();
+        let ctx = a.ctx.clone().unwrap();
+        let r = a.run("edit.cut", json!({})).unwrap();
+        put_result(&mut a, &ctx, &r);
+        let r = a.run("edit.pasteSpecial", json!({})).unwrap();
+        let ids: Vec<&str> = r["formats"].as_array().unwrap().iter().filter_map(|f| f["id"].as_str()).collect();
+        assert!(ids.contains(&"emf"), "EMF is offered: {ids:?}");
+        let r = a.run("edit.pasteSpecial", json!({"as": "emf"})).unwrap();
+        assert_eq!(r["pastedAs"], "emf");
     }
 
     /// A clipboard holding nothing pasteable says what it holds; an empty one says it is empty; a

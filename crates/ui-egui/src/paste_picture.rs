@@ -87,21 +87,31 @@ fn leave_equation(app: &mut WordApp) {
     }
 }
 
+/// Paste the clipboard's SVG or EMF flavour as vector data, when it holds one that inserts.
+/// Ordinary Paste tries this before the text beside it: a drawing program copies its art
+/// with the markup (or a label) as text, and the text is not what was copied (#1910).
+pub(crate) fn paste_vector(app: &mut WordApp) -> Option<Result<Value, String>> {
+    let clip = system_clipboard::handle(app)?;
+    let flavor = clip.read(&[SVG, EMF]).ok().flatten()?;
+    if flavor.data.is_empty() || (flavor.data.len() as u64) > MAX_FILE_BYTES {
+        return None;
+    }
+    leave_equation(app);
+    let r = app.execute("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&flavor.data)}));
+    if r.is_err() {
+        return None;
+    }
+    app.select_inserted_picture(&r);
+    Some(r)
+}
+
 /// Paste copied picture files, or the bitmap if allowed and there are no copied files.
 pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Value, String>> {
     let clip = system_clipboard::handle(app)?;
     // Vector art first: an SVG or EMF flavour is kept as vector data, where the bitmap
     // flavour beside it would lose that (#1910). EMF is Windows' CF_ENHMETAFILE.
-    if let Ok(Some(flavor)) = clip.read(&[SVG, EMF])
-        && !flavor.data.is_empty()
-        && (flavor.data.len() as u64) <= MAX_FILE_BYTES
-    {
-        leave_equation(app);
-        let r = app.execute("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&flavor.data)}));
-        if r.is_ok() {
-            app.select_inserted_picture(&r);
-            return Some(r);
-        }
+    if let Some(r) = paste_vector(app) {
+        return Some(r);
     }
     let r = match clip.read_files().ok().flatten().filter(|f| !f.is_empty()) {
         Some(files) => paste_files(app, files)?,
@@ -259,6 +269,18 @@ mod tests {
         unreadable.run("insert.equation", json!({"linear": "abc"})).unwrap();
         assert!(paste(&mut unreadable, true).is_some_and(|r| r.is_err()));
         assert!(unreadable.session.math.is_some());
+    }
+
+    /// Ordinary Paste takes a drawing program's SVG flavour over the markup text beside it,
+    /// keeping the picture as vector data; Paste Special isn't needed for it (#1910).
+    #[test]
+    fn ordinary_paste_prefers_svg_over_its_markup_text() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#;
+        let mut a = app_holding(&[Flavor::text(std::str::from_utf8(svg).unwrap()), Flavor::new(SVG, svg.to_vec()), rgba8(4, 4, 200)]);
+        a.run("edit.paste", json!({})).unwrap();
+        assert_eq!(pictures(&mut a), 1);
+        assert!(a.session.doc.media.keys().any(|k| k.ends_with(".svg")), "kept as vector data");
+        assert!(!a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("<svg"), "the markup text isn't pasted");
     }
 
     /// Text on the clipboard wins over a picture beside it (#584).

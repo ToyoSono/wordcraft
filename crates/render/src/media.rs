@@ -164,11 +164,10 @@ fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Resul
     decode_pixmap_within(bytes, fx, wordcraft_geom::MAX_DECODED_BYTES)
 }
 
-/// Rasterises an SVG picture (#1910) through craft-svg's bounded tree-render path, which keeps
-/// text and embedded raster images. The vector bytes stay in the document media; only the
-/// drawing is rasterised, at the picture's natural size capped to a pixmap side.
-fn rasterize_svg(bytes: &[u8], _fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
-    use craft_svg::tree::{draw, usvg};
+/// Parses an SVG picture (#1910) through craft-svg's bounded tree path, which keeps text and
+/// embedded raster images, with the system fonts loaded once.
+fn parse_svg(bytes: &[u8]) -> Result<craft_svg::tree::usvg::Tree, Refusal> {
+    use craft_svg::tree::usvg;
     static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
     let fonts = FONTS.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
@@ -204,14 +203,24 @@ fn rasterize_svg(bytes: &[u8], _fx: wordcraft_doc::picfx::PicFx) -> Result<Pixma
     // usvg defaults to Times New Roman, which a Linux system may not have; sans-serif
     // resolves through fontdb's generic-family fallback instead of dropping the text.
     let options = usvg::Options { fontdb: std::sync::Arc::clone(fonts), font_family: "sans-serif".into(), ..Default::default() };
-    let tree = craft_svg::tree::parse(bytes, &craft_svg::tree::Limits::default(), &options)
-        .map_err(|e| Refusal::Broken(format!("the SVG could not be read: {e}")))?;
+    craft_svg::tree::parse(bytes, &craft_svg::tree::Limits::default(), &options)
+        .map_err(|e| Refusal::Broken(format!("the SVG could not be read: {e}")))
+}
+
+/// Long side an SVG picture is rasterised at. The vector bytes stay in the document media;
+/// only the drawing is rasterised, and at the natural size alone a small drawing (a molecule
+/// copied at a few dozen pixels) blurred as soon as it was enlarged on the page (#1910).
+const SVG_RASTER_LONG_SIDE: f64 = 3072.0;
+
+fn rasterize_svg(bytes: &[u8], _fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
+    use craft_svg::tree::{draw, usvg};
+    let tree = parse_svg(bytes)?;
     let size = tree.size();
     let (nw, nh) = (size.width(), size.height());
     if !(nw.is_finite() && nh.is_finite() && nw > 0.0 && nh > 0.0) {
         return Err(Refusal::Broken("the SVG has no size".into()));
     }
-    let scale = (f64::from(MAX_DECODE_SIDE) / f64::from(nw.max(nh))).min(2.0);
+    let scale = SVG_RASTER_LONG_SIDE / f64::from(nw.max(nh));
     let w = ((f64::from(nw) * scale).ceil() as u32).clamp(1, MAX_DECODE_SIDE);
     let h = ((f64::from(nh) * scale).ceil() as u32).clamp(1, MAX_DECODE_SIDE);
     let ts = usvg::Transform::from_scale(w as f32 / nw, h as f32 / nh);
@@ -1374,6 +1383,8 @@ mod tests {
         assert!(pm.width() > 0 && pm.height() > 0);
         let dark = pm.data().iter().filter(|p| p.a > 0 && p.r < 60 && p.g < 60 && p.b < 60).count();
         assert!(dark > 0, "the text label is drawn, not dropped");
+        // Rasterised well past its natural size, so enlarging it on the page stays sharp.
+        assert_eq!(pm.width(), 3072);
     }
 
     fn add_raster(doc: &mut Document, key: &str, img: image::RgbImage) {
