@@ -6,6 +6,7 @@
 
 mod fit;
 mod model_bridge;
+mod svg_blip;
 
 pub use craft_docx::{
     DEFAULT_SPIN_COUNT, DocxError, EmbeddedFont, Flavor, MAX_PASSWORD_CHARS, MAX_SOURCES, MAX_XML_FILE, PASSWORD_REQUIRED, PasswordCheck,
@@ -69,7 +70,10 @@ pub fn read_with(bytes: &[u8], opts: &ReadOptions) -> Result<wordcraft_doc::Docu
     let shared_opts =
         craft_docx::ReadOptions { password: opts.password, chunks: opts.chunks.as_ref().map(|_| &bridge_importer as craft_docx::ChunkImporter) };
 
-    let shared = craft_docx::read_with(bytes, &shared_opts)?;
+    // A Word SVG picture's vector data sits in the asvg:svgBlip extension beside its PNG
+    // fallback; point the blip at it so the vector data is what loads (#1910).
+    let bytes = svg_blip::prefer_svg(bytes);
+    let shared = craft_docx::read_with(&bytes, &shared_opts)?;
     from_shared_model(shared)
 }
 
@@ -82,20 +86,32 @@ pub fn read_xml(bytes: &[u8]) -> Result<wordcraft_doc::Document, DocxError> {
 /// Write a document as `.docx`.
 pub fn write(doc: &wordcraft_doc::Document) -> Result<Vec<u8>, DocxError> {
     let shared = to_shared_model(doc)?;
-    craft_docx::write(&shared)
+    Ok(if doc.media.keys().any(|k| k.to_ascii_lowercase().ends_with(".svg")) {
+        svg_blip::add_fallbacks(&craft_docx::write(&shared)?)
+    } else {
+        craft_docx::write(&shared)?
+    })
 }
 
 /// Write a document with a specific package flavor.
 pub fn write_as(doc: &wordcraft_doc::Document, flavor: Flavor) -> Result<Vec<u8>, DocxError> {
     let shared = to_shared_model(doc)?;
-    craft_docx::write_as(&shared, flavor)
+    Ok(if doc.media.keys().any(|k| k.to_ascii_lowercase().ends_with(".svg")) {
+        svg_blip::add_fallbacks(&craft_docx::write_as(&shared, flavor)?)
+    } else {
+        craft_docx::write_as(&shared, flavor)?
+    })
 }
 
 /// Write a Word package with the already-confirmed loss of radio interactivity.
 pub fn write_as_flattening_radios(doc: &wordcraft_doc::Document, flavor: Flavor) -> Result<Vec<u8>, DocxError> {
     let shared = to_shared_model(doc)?;
     let options = craft_docx::WriteOptions { flatten_radio_controls: true, ..Default::default() };
-    craft_docx::write_as_with_options(&shared, flavor, options)
+    Ok(if doc.media.keys().any(|k| k.to_ascii_lowercase().ends_with(".svg")) {
+        svg_blip::add_fallbacks(&craft_docx::write_as_with_options(&shared, flavor, options)?)
+    } else {
+        craft_docx::write_as_with_options(&shared, flavor, options)?
+    })
 }
 
 /// Write a document as a Flat OPC XML file.

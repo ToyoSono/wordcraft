@@ -32,7 +32,7 @@ impl PasteSpecialForm {
     pub(crate) fn read(app: &WordApp, payload: &Value) -> Self {
         let formats: Vec<String> = wordcraft_engine::cmd::paste::available(&app.session, payload).into_iter().map(str::to_string).collect();
         let mut kept = json!({});
-        for k in ["text", "html", "rtf", "picture"] {
+        for k in ["text", "html", "rtf", "picture", "svg", "emf"] {
             if let Some(t) = payload.get(k).and_then(Value::as_str) {
                 kept[k] = json!(t);
             }
@@ -85,6 +85,8 @@ impl WordForm for PasteSpecialForm {
                 "formatted" => "Keeps the fonts and formatting of the copied text.",
                 "rtf" => "Reads the clipboard's rich text and keeps its formatting.",
                 "html" => "Reads the clipboard's web content and keeps its formatting.",
+                "svg" => "Pastes the clipboard's SVG picture as vector data.",
+                "emf" => "Pastes the clipboard's enhanced metafile as vector data.",
                 "picture" => "Pastes the clipboard's picture.",
                 _ => "Drops all formatting and pastes plain text.",
             };

@@ -3204,6 +3204,25 @@ fn paste_special_lists_and_pastes_a_picture() {
     assert!(s.run("edit.pasteSpecial", &json!({"as": "picture"})).is_err());
 }
 
+/// Paste Special offers SVG and EMF as vector formats and keeps their vector data (#1910).
+#[test]
+fn paste_special_lists_and_pastes_vector_pictures() {
+    let mut s = s();
+    let svg = crate::cmd::insert::base64_encode(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#,
+    );
+    let png = crate::cmd::insert::base64_encode(&tiny_png());
+    let r = run(&mut s, "edit.pasteSpecial", json!({"svg": svg, "picture": png}));
+    let ids: Vec<&str> = r["formats"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["svg", "picture"], "vector before the bitmap");
+    let r = run(&mut s, "edit.pasteSpecial", json!({"as": "svg", "svg": svg}));
+    assert_eq!(r["pastedAs"], "svg");
+    assert!(s.doc.media.keys().any(|k| k.ends_with(".svg")), "kept as vector data: {:?}", s.doc.media.keys().collect::<Vec<_>>());
+    // A bitmap under a vector name is refused, not pasted as vector.
+    assert!(s.run("edit.pasteSpecial", &json!({"as": "svg", "svg": png})).is_err());
+    assert!(s.run("edit.pasteSpecial", &json!({"as": "emf", "emf": png})).is_err());
+}
+
 #[test]
 fn clipboard_pane_collects_copies_and_pastes_one_undoably() {
     let mut s = s();

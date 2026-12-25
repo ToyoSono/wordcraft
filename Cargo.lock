@@ -9054,6 +9054,7 @@ dependencies = [
  "base64 0.23.1",
  "cfb",
  "craft-docx",
+ "craft-svg",
  "craft-wordmodel",
  "craft-xml",
  "craft-zip",

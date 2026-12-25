@@ -150,6 +150,14 @@ pub(crate) fn clipboard_png(app: &WordApp) -> Option<Vec<u8>> {
     read_picture_file(&path, MAX_FILE_BYTES.min(wordcraft_engine::cmd::paste::MAX_PICTURE_BYTES as u64 / 4 * 3))
 }
 
+/// The clipboard's vector picture in `mime` (`image/svg+xml` or `image/emf`), for Paste
+/// Special to offer as vector data. `None` when absent, empty or too large.
+pub(crate) fn clipboard_vector(app: &WordApp, mime: &str) -> Option<Vec<u8>> {
+    let clip = system_clipboard::handle(app)?;
+    let flavor = clip.read(&[mime]).ok().flatten()?;
+    (!flavor.data.is_empty() && (flavor.data.len() as u64) <= MAX_FILE_BYTES).then_some(flavor.data)
+}
+
 /// The bytes of the regular file at `path` when it holds at most `limit` of them; `None` for
 /// anything else, such as a device like `/dev/zero` that never ends (#3692). A file that says it
 /// is larger is refused before any of it is read.

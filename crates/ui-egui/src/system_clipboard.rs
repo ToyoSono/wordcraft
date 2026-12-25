@@ -145,7 +145,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
         }
         return PasteFill::Continue;
     };
-    let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
+    let explicit = ["text", "html", "rtf", "picture", "svg", "emf"].iter().any(|k| o.contains_key(*k));
     let mut live_text = None;
     if let Some(raw_event_text) = raw_event_text {
         let read = clip.read_text().ok().flatten();
@@ -184,7 +184,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     }
     // Keep Text Only needs nothing more; a caller that passed formats of its own (an agent, Paste
     // Special's OK) has them already.
-    if id == "edit.pasteText" || ["html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)) {
+    if id == "edit.pasteText" || ["html", "rtf", "picture", "svg", "emf"].iter().any(|k| o.contains_key(*k)) {
         return PasteFill::Continue;
     }
     if let Some(html) = read_markup(&clip, HTML) {
@@ -222,12 +222,22 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     if owned {
         o.insert("text".into(), Value::String(app.session.clipboard_text.clone()));
     }
-    if id == "edit.pasteSpecial"
-        && let Some(png) = paste_picture::clipboard_png(app)
-    {
-        let data = wordcraft_engine::cmd::insert::base64_encode(&png);
-        if data.len() <= MAX_PICTURE_BYTES {
-            o.insert("picture".into(), Value::String(data));
+    if id == "edit.pasteSpecial" {
+        // Vector flavours beside the bitmap, so Paste Special can offer them as vector
+        // data rather than only the rasterised picture (#1910).
+        for (key, mime) in [("svg", SVG), ("emf", EMF)] {
+            if let Some(bytes) = paste_picture::clipboard_vector(app, mime) {
+                let data = wordcraft_engine::cmd::insert::base64_encode(&bytes);
+                if data.len() <= MAX_PICTURE_BYTES {
+                    o.insert(key.into(), Value::String(data));
+                }
+            }
+        }
+        if let Some(png) = paste_picture::clipboard_png(app) {
+            let data = wordcraft_engine::cmd::insert::base64_encode(&png);
+            if data.len() <= MAX_PICTURE_BYTES {
+                o.insert("picture".into(), Value::String(data));
+            }
         }
     }
     PasteFill::Continue
@@ -1023,6 +1033,19 @@ mod tests {
         let r = a.run("edit.pasteSpecial", json!({"as": "picture"})).unwrap();
         assert_eq!(r["pastedAs"], "picture");
         assert_eq!(a.session.doc.media.len(), 1);
+    }
+
+    /// Paste Special offers the clipboard's SVG flavour as vector data beside the bitmap.
+    #[test]
+    fn paste_special_offers_the_clipboard_svg() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#.to_vec();
+        let mut a = app_holding(&[Flavor::new(SVG, svg), rgba8(4, 4, 200)]);
+        let r = a.run("edit.pasteSpecial", json!({})).unwrap();
+        let ids: Vec<&str> = r["formats"].as_array().unwrap().iter().filter_map(|f| f["id"].as_str()).collect();
+        assert_eq!(ids, ["svg", "picture"]);
+        let r = a.run("edit.pasteSpecial", json!({"as": "svg"})).unwrap();
+        assert_eq!(r["pastedAs"], "svg");
+        assert!(a.session.doc.media.keys().any(|k| k.ends_with(".svg")), "kept as vector data");
     }
 
     /// A clipboard holding nothing pasteable says what it holds; an empty one says it is empty; a

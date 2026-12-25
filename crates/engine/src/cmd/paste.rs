@@ -30,8 +30,10 @@ pub const MAX_PICTURE_BYTES: usize = 96 << 20;
 const MAX_DEPTH: usize = 64;
 
 /// The formats, in the order the dialog lists them: (id, label).
-pub const FORMATS: [(&str, &str); 5] = [
+pub const FORMATS: [(&str, &str); 7] = [
     ("formatted", "Formatted Text"),
+    ("svg", "SVG Picture"),
+    ("emf", "Picture (Enhanced Metafile)"),
     ("rtf", "Rich Text Format (RTF)"),
     ("html", "HTML Format"),
     ("picture", "Picture"),
@@ -42,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.pasteSpecial", "Paste Special", "Home › Clipboard › Paste", paste_special)
             .key("Mod+Alt+V")
-            .params(r#"{"as"?: "formatted"|"rtf"|"html"|"picture"|"text", "text"?: string, "html"?: string, "rtf"?: string, "picture"?: base64, "privateClipboard"?: bool}"#),
+            .params(r#"{"as"?: "formatted"|"svg"|"emf"|"rtf"|"html"|"picture"|"text", "text"?: string, "html"?: string, "rtf"?: string, "picture"?: base64, "svg"?: base64, "emf"?: base64, "privateClipboard"?: bool}"#),
     ]
 }
 
@@ -122,7 +124,7 @@ fn source(s: &Session, v: &Value, fmt: &str) -> Option<String> {
         "formatted" => None,
         "rtf" => p::str(v, "rtf").map(str::to_string).or_else(|| clip_text(s, v).filter(|t| looks_like_rtf(t))).and_then(non_empty),
         "html" => p::str(v, "html").map(str::to_string).or_else(|| clip_text(s, v).filter(|t| looks_like_html(t))).and_then(non_empty),
-        "picture" => p::str(v, "picture").map(str::to_string).and_then(non_empty),
+        "picture" | "svg" | "emf" => p::str(v, fmt).map(str::to_string).and_then(non_empty),
         "text" => clip_text(s, v).and_then(non_empty),
         _ => None,
     }
@@ -143,14 +145,16 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             return Err(CmdError::Params(format!("`{k}` is larger than {} MB", MAX_PASTE_BYTES >> 20)));
         }
     }
-    if p::str(v, "picture").is_some_and(|t| t.len() > MAX_PICTURE_BYTES) {
-        return Err(CmdError::Params(format!("`picture` is larger than {} MB", MAX_PICTURE_BYTES >> 20)));
+    for k in ["picture", "svg", "emf"] {
+        if p::str(v, k).is_some_and(|t| t.len() > MAX_PICTURE_BYTES) {
+            return Err(CmdError::Params(format!("`{k}` is larger than {} MB", MAX_PICTURE_BYTES >> 20)));
+        }
     }
     let ids = available(s, v);
     let Some(fmt) = p::str(v, "as") else {
         // No format chosen: list them and ask a front end (if any) to show the dialog.
         let mut req = json!({"open": "pasteSpecial", "formats": ids});
-        for k in ["text", "html", "rtf", "picture"] {
+        for k in ["text", "html", "rtf", "picture", "svg", "emf"] {
             if let Some(t) = p::str(v, k) {
                 req[k] = json!(t);
             }
@@ -169,8 +173,10 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         "rtf" => "rtf",
         "html" => "html",
         "picture" | "png" | "image" => "picture",
+        "svg" => "svg",
+        "emf" | "enhanced-metafile" => "emf",
         "text" | "unformatted" | "plain" => "text",
-        other => return Err(CmdError::Params(format!("unknown format `{other}` (formatted, rtf, html, picture or text)"))),
+        other => return Err(CmdError::Params(format!("unknown format `{other}` (formatted, svg, emf, rtf, html, picture or text)"))),
     };
     let Some(src) = source(s, v, fmt) else {
         return Err(CmdError::Failed(if ids.is_empty() {
@@ -186,7 +192,19 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "picture" => {
+        "picture" | "svg" | "emf" => {
+            // Vector formats must hold vector data, not a bitmap under a vector name (#1910).
+            if fmt != "picture" {
+                let bytes = super::insert::base64_decode(&src).ok_or_else(|| CmdError::Params("bad base64 data".into()))?;
+                let ok = if fmt == "svg" {
+                    super::insert::svg_size(&bytes).is_some()
+                } else {
+                    wordcraft_render::metafile_size(&bytes).is_some_and(|(_, _, e)| e == "emf")
+                };
+                if !ok {
+                    return Err(CmdError::Failed(format!("the clipboard's {fmt} content is not a valid {} picture", fmt.to_ascii_uppercase())));
+                }
+            }
             let mut r = super::insert::picture(s, &json!({"data": src}))?;
             r["pastedAs"] = json!(fmt);
             return Ok(r);
