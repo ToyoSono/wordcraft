@@ -151,10 +151,17 @@ pub fn decode_pixmap_fx(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Option
     decode_pixmap_checked(bytes, fx).ok()
 }
 
-/// [`decode_pixmap_fx`], with why a picture isn't decoded (#5637).
+/// Whether `bytes` is an SVG picture, drawn by rasterising it at the size it is drawn at
+/// ([`svg_pixmap_at`]) rather than decoding fixed pixels.
+fn is_svg(bytes: &[u8]) -> bool {
+    craft_svg::sniff::is_svg(bytes) || craft_svg::sniff::is_svgz(bytes)
+}
+
+/// [`decode_pixmap_fx`], with why a picture isn't decoded (#5637). An SVG is rasterised at its
+/// natural size here; a drawn one is rasterised at its drawn size instead ([`pixmap_for`]).
 fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
-    if craft_svg::sniff::is_svg(bytes) || craft_svg::sniff::is_svgz(bytes) {
-        return rasterize_svg(bytes, fx);
+    if is_svg(bytes) {
+        return rasterize_svg(bytes, fx, (0.0, 0.0));
     }
     // The shared probe also charges what the decoder holds beside its output (#3644).
     let probe = wordcraft_geom::picture::probe(bytes)?;
@@ -207,12 +214,34 @@ fn parse_svg(bytes: &[u8]) -> Result<craft_svg::tree::usvg::Tree, Refusal> {
         .map_err(|e| Refusal::Broken(format!("the SVG could not be read: {e}")))
 }
 
-/// Long side an SVG picture is rasterised at. The vector bytes stay in the document media;
-/// only the drawing is rasterised, and at the natural size alone a small drawing (a molecule
-/// copied at a few dozen pixels) blurred as soon as it was enlarged on the page (#1910).
-const SVG_RASTER_LONG_SIDE: f64 = 3072.0;
+/// Smallest and largest step an SVG picture is rasterised at, in device pixels a side
+/// ([`svg_step`]). The vector bytes stay in the document media; only the drawing is
+/// rasterised, at the size it is drawn at, so enlarging it on the page or zooming in
+/// re-rasterises it instead of stretching the pixels made for a smaller drawing (#1910).
+const SVG_MIN_STEP: u32 = 64;
+const SVG_MAX_STEP: u32 = 16384;
 
-fn rasterize_svg(bytes: &[u8], _fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
+/// Most pixels one SVG raster may hold: what the media cache keeps, so a raster is cached
+/// whole instead of being reduced to fit it ([`RasterLevel::cacheable`]).
+const SVG_MAX_PIXELS: u64 = (CACHE_BYTES / 4) as u64;
+
+/// The step an SVG drawn `need` device pixels large on a side is rasterised at: `need`
+/// rounded up to a power of two, so a resize or zoom re-rasterises only when it crosses a
+/// step, and each step is cached apart ([`svg_pixmap_at`]).
+fn svg_step(need: f64) -> u32 {
+    if need.is_nan() || need <= f64::from(SVG_MIN_STEP) {
+        return SVG_MIN_STEP;
+    }
+    if need >= f64::from(SVG_MAX_STEP) {
+        return SVG_MAX_STEP;
+    }
+    (need.ceil() as u32).next_power_of_two()
+}
+
+/// Rasterises an SVG picture covering `need` device pixels on both sides (its drawn size,
+/// stepped by [`svg_step`]); a `need` of zero rasterises it at its natural size. The caps
+/// above bound the raster however large it is drawn.
+fn rasterize_svg(bytes: &[u8], _fx: wordcraft_doc::picfx::PicFx, need: (f64, f64)) -> Result<Pixmap, Refusal> {
     use craft_svg::tree::{draw, usvg};
     let tree = parse_svg(bytes)?;
     let size = tree.size();
@@ -220,9 +249,17 @@ fn rasterize_svg(bytes: &[u8], _fx: wordcraft_doc::picfx::PicFx) -> Result<Pixma
     if !(nw.is_finite() && nh.is_finite() && nw > 0.0 && nh > 0.0) {
         return Err(Refusal::Broken("the SVG has no size".into()));
     }
-    let scale = SVG_RASTER_LONG_SIDE / f64::from(nw.max(nh));
-    let w = ((f64::from(nw) * scale).ceil() as u32).clamp(1, MAX_DECODE_SIDE);
-    let h = ((f64::from(nh) * scale).ceil() as u32).clamp(1, MAX_DECODE_SIDE);
+    let cover = |need: f64, natural: f32| if need.is_finite() && need > 0.0 { need / f64::from(natural) } else { 0.0 };
+    let mut scale = cover(need.0, nw).max(cover(need.1, nh));
+    if !(scale.is_finite() && scale > 0.0) {
+        scale = 1.0;
+    }
+    let side = |natural: f32, scale: f64| ((f64::from(natural) * scale).ceil() as u32).clamp(1, MAX_DECODE_SIDE);
+    let (mut w, mut h) = (side(nw, scale), side(nh, scale));
+    if u64::from(w) * u64::from(h) > SVG_MAX_PIXELS {
+        scale *= (SVG_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt();
+        (w, h) = (side(nw, scale), side(nh, scale));
+    }
     let ts = usvg::Transform::from_scale(w as f32 / nw, h as f32 / nh);
     let pm = draw::render(&tree, ts, w, h, 0, wordcraft_geom::MAX_DECODED_BYTES)
         .map_err(|e| Refusal::Broken(format!("the SVG could not be drawn: {}", e.message)))?;
@@ -863,11 +900,18 @@ pub(crate) fn draw_page_picture(ctx: &mut RenderContext, doc: &Document, page: &
 /// of its full size ([`level_for`]), the step in the key, so a page of phone photos fits and
 /// redraws without decoding again. A picture drawn at its full size or larger is kept whole,
 /// unless it is too large for the cache, when it is reduced by whatever whole factor fits it
-/// ([`RasterLevel::cacheable`]). The result also says how much of the picture each sample covers.
+/// ([`RasterLevel::cacheable`]). An SVG picture has no full size: it is rasterised at a
+/// power-of-two step of `need` instead ([`svg_step`]), so drawing it larger re-rasterises it.
+/// The result also says how much of the picture each sample covers.
 pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::PicFx, need: (f64, f64)) -> Decoded {
     let Some(bytes) = doc.media.get(key) else { return Err(Refusal::NotAPicture) };
     let fx = fx.clamped();
     let base = base_key(key, fx);
+    if is_svg(bytes) {
+        // No fixed pixels to reduce: rasterise at the drawn size, stepped so a resize or
+        // zoom re-rasterises only when it crosses a step (#1910).
+        return svg_pixmap_at(bytes, &base, fx, (svg_step(need.0), svg_step(need.1)));
+    }
     let level = wanted_level(bytes, need);
     if let Some(v) = PREFETCHED.with_borrow(|m| if m.is_empty() { None } else { m.get(&(level_key(&base, level), src_id(bytes))).cloned() }) {
         return v;
@@ -1077,6 +1121,63 @@ fn decode_full(src: &Arc<Vec<u8>>, fx: wordcraft_doc::picfx::PicFx) -> Decoded {
     decode_pixmap_checked(src, fx).map(|pm| RasterLevel::full(Arc::new(pm)))
 }
 
+/// The cache key of an SVG picture rasterised at `step` device pixels a side.
+fn svg_key(base: &str, step: (u32, u32)) -> String {
+    format!("{base}#svg{}x{}", step.0, step.1)
+}
+
+/// An SVG picture rasterised at `step` ([`svg_step`]): from the cache, from a rasterisation
+/// another render has in progress, or rasterised here, once a step. A refusal is kept under
+/// the base key, so a broken SVG isn't parsed again for every step it is drawn at.
+fn svg_pixmap_at(src: &Arc<Vec<u8>>, base: &str, fx: wordcraft_doc::picfx::PicFx, step: (u32, u32)) -> Decoded {
+    let key = svg_key(base, step);
+    let (id, slot) = {
+        let mut cache = lock(images());
+        if let Some(hit) = cache.levels.get(&key, src) {
+            return hit;
+        }
+        if let Some(Err(refusal)) = cache.levels.get(base, src) {
+            return Err(refusal);
+        }
+        let id = (key.clone(), src_id(src));
+        let slot = cache.decoding.entry(id.clone()).or_default().clone();
+        (id, slot)
+    };
+    let out = {
+        let mut made = lock(&slot);
+        let hit = lock(images()).levels.get(&key, src);
+        match hit {
+            Some(hit) => hit,
+            None => {
+                let rasterised = made.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    lock(&DECODED).push((src_id(src), std::thread::current().id()));
+                    rasterize_svg(src, fx, (f64::from(step.0), f64::from(step.1))).map(|pm| RasterLevel::full(Arc::new(pm)))
+                });
+                match rasterised.clone() {
+                    Ok(raster) => {
+                        let raster = raster.cacheable();
+                        lock(images()).levels.insert(&key, src, Ok(raster.clone()), bitmap_bytes(&raster.pixmap));
+                        Ok(raster)
+                    }
+                    Err(refusal) => {
+                        lock(images()).levels.insert(base, src, Err(refusal.clone()), 0);
+                        Err(refusal)
+                    }
+                }
+            }
+        }
+    };
+    // Each one lets go of the slot before looking, so the last one out always sees only the map's.
+    let mine = Arc::downgrade(&slot);
+    drop(slot);
+    let mut cache = lock(images());
+    if cache.decoding.get(&id).is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), mine.as_ptr()) && Arc::strong_count(s) == 1) {
+        cache.decoding.remove(&id);
+    }
+    out
+}
+
 /// Every full decode in tests, by source allocation and the thread it ran on ([`decodes`]).
 #[cfg(test)]
 pub(crate) static DECODED: Mutex<Vec<(usize, std::thread::ThreadId)>> = Mutex::new(Vec::new());
@@ -1229,7 +1330,9 @@ fn wanted(doc: &Document, it: &Draw, view: Affine, visible: &kurbo::Rect, jobs: 
         Draw::Image { rect, media, crop, fx, .. } => {
             let r = super::kurbo_rect(rect);
             let Some(src) = doc.media.get(media) else { return };
-            if !r.overlaps(*visible) || craft_metafile::is_metafile(src) {
+            // An SVG is rasterised at its drawn size in the draw loop ([`svg_pixmap_at`]);
+            // there are no fixed pixels to decode ahead.
+            if !r.overlaps(*visible) || craft_metafile::is_metafile(src) || is_svg(src) {
                 return;
             }
             let fx = fx.clamped();
@@ -1383,8 +1486,29 @@ mod tests {
         assert!(pm.width() > 0 && pm.height() > 0);
         let dark = pm.data().iter().filter(|p| p.a > 0 && p.r < 60 && p.g < 60 && p.b < 60).count();
         assert!(dark > 0, "the text label is drawn, not dropped");
-        // Rasterised well past its natural size, so enlarging it on the page stays sharp.
-        assert_eq!(pm.width(), 3072);
+    }
+
+    #[test]
+    fn svg_picture_rerasterises_at_the_drawn_size() {
+        // Drawn larger (resized on the page, or zoomed in), an SVG is rasterised again at
+        // the larger size instead of stretching the pixels made for the smaller drawing;
+        // drawn at a size already made, the cached raster is reused (#1910).
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="red"/></svg>"#;
+        let mut doc = Document::new();
+        let src = Arc::new(svg.to_vec());
+        doc.media.insert("drawn-size.svg".to_string(), Arc::clone(&src));
+        let small = pixmap_for(&doc, "drawn-size.svg", Default::default(), (80.0, 40.0)).unwrap();
+        assert!(f64::from(small.width()) >= 80.0 && f64::from(small.height()) >= 40.0, "the raster covers the drawn size");
+        assert!(f64::from(small.width()) < 160.0, "and is not made far larger than drawn");
+        let made = decodes(&src);
+        let again = pixmap_for(&doc, "drawn-size.svg", Default::default(), (90.0, 45.0)).unwrap();
+        assert_eq!(again.width(), small.width(), "a nearby size reuses the same step");
+        assert_eq!(decodes(&src), made, "without rasterising again");
+        let large = pixmap_for(&doc, "drawn-size.svg", Default::default(), (800.0, 400.0)).unwrap();
+        assert!(f64::from(large.width()) >= 800.0 && f64::from(large.height()) >= 400.0, "drawn larger, the raster covers the new size");
+        assert!(large.width() > small.width(), "by rasterising again, not by stretching");
+        let back = pixmap_for(&doc, "drawn-size.svg", Default::default(), (80.0, 40.0)).unwrap();
+        assert_eq!(back.width(), small.width(), "drawn small again, the earlier step is still cached");
     }
 
     fn add_raster(doc: &mut Document, key: &str, img: image::RgbImage) {
