@@ -167,15 +167,43 @@ fn decode_pixmap_checked(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Resul
 /// Rasterises an SVG picture (#1910) through craft-svg's bounded tree-render path, which keeps
 /// text and embedded raster images. The vector bytes stay in the document media; only the
 /// drawing is rasterised, at the picture's natural size capped to a pixmap side.
-fn rasterize_svg(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
+fn rasterize_svg(bytes: &[u8], _fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap, Refusal> {
     use craft_svg::tree::{draw, usvg};
     static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
     let fonts = FONTS.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
         db.load_system_fonts();
+        // fontconfig's generic aliases can name a family that isn't installed (FreeSans on
+        // a stock Ubuntu), and usvg then drops text set in that generic family. Point any
+        // generic family with no loaded face at a family that is loaded.
+        let loaded: Vec<String> = db.faces().flat_map(|f| f.families.iter().map(|(name, _)| name.clone())).collect();
+        let pick = |candidates: &[&str]| {
+            candidates
+                .iter()
+                .find(|c| loaded.iter().any(|name| name.eq_ignore_ascii_case(c)))
+                .map(|c| c.to_string())
+                .or_else(|| loaded.first().cloned())
+        };
+        for (generic, candidates) in [
+            (usvg::fontdb::Family::SansSerif, &["DejaVu Sans", "Liberation Sans", "Noto Sans", "Arial", "Helvetica"][..]),
+            (usvg::fontdb::Family::Serif, &["DejaVu Serif", "Liberation Serif", "Noto Serif", "Times New Roman", "Times"][..]),
+            (usvg::fontdb::Family::Monospace, &["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Courier New", "Courier"][..]),
+        ] {
+            if !loaded.iter().any(|name| name.eq_ignore_ascii_case(db.family_name(&generic)))
+                && let Some(name) = pick(candidates)
+            {
+                match generic {
+                    usvg::fontdb::Family::SansSerif => db.set_sans_serif_family(name),
+                    usvg::fontdb::Family::Serif => db.set_serif_family(name),
+                    _ => db.set_monospace_family(name),
+                }
+            }
+        }
         std::sync::Arc::new(db)
     });
-    let options = usvg::Options { fontdb: std::sync::Arc::clone(fonts), ..Default::default() };
+    // usvg defaults to Times New Roman, which a Linux system may not have; sans-serif
+    // resolves through fontdb's generic-family fallback instead of dropping the text.
+    let options = usvg::Options { fontdb: std::sync::Arc::clone(fonts), font_family: "sans-serif".into(), ..Default::default() };
     let tree = craft_svg::tree::parse(bytes, &craft_svg::tree::Limits::default(), &options)
         .map_err(|e| Refusal::Broken(format!("the SVG could not be read: {e}")))?;
     let size = tree.size();
@@ -189,7 +217,6 @@ fn rasterize_svg(bytes: &[u8], fx: wordcraft_doc::picfx::PicFx) -> Result<Pixmap
     let ts = usvg::Transform::from_scale(w as f32 / nw, h as f32 / nh);
     let pm = draw::render(&tree, ts, w, h, 0, wordcraft_geom::MAX_DECODED_BYTES)
         .map_err(|e| Refusal::Broken(format!("the SVG could not be drawn: {}", e.message)))?;
-    let _ = fx;
     // tiny-skia pixmaps are premultiplied RGBA, which is exactly the layout Pixmap holds.
     let data: Vec<vello_cpu::color::PremulRgba8> =
         pm.data().as_chunks::<4>().0.iter().map(|p| vello_cpu::color::PremulRgba8 { r: p[0], g: p[1], b: p[2], a: p[3] }).collect();

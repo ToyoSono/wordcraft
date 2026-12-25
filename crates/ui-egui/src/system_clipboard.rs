@@ -277,8 +277,7 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
                 .collect()
         }
         Some(Err(e)) => match copied_vector(app) {
-            // No pixels to offer (an SVG picture isn't rasterised yet), but its vector
-            // data still copies.
+            // No pixels to offer, but the picture's vector data still copies.
             Some((mime, bytes)) => [Some(ClipItem::custom(mime, bytes)), item(ClipItem::Html, s("html")), item(ClipItem::Text, s("text"))]
                 .into_iter()
                 .flatten()

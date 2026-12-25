@@ -189,9 +189,8 @@ pub(crate) fn image_ext(bytes: &[u8]) -> &'static str {
 
 /// Natural size in points of an SVG picture from its root `width`/`height` (CSS px at 96 ppi,
 /// pt, mm, cm, in) or its `viewBox`, and `"svg"`; None when the bytes are not an SVG document.
-/// The bytes are kept as vector data in the document media (#1910); rendering and DOCX
-/// `asvg:svgBlip` writing are separate work, so an SVG picture may draw as a placeholder
-/// until they land.
+/// The bytes are kept as vector data in the document media (#1910) and rasterised only for
+/// drawing; DOCX `asvg:svgBlip` writing is separate work.
 pub(crate) fn svg_size(bytes: &[u8]) -> Option<(f32, f32, &'static str)> {
     let text = std::str::from_utf8(bytes.get(..bytes.len().min(1 << 20))?).ok()?;
     let start = text.find("<svg")?;
